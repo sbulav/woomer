@@ -6,10 +6,10 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-hyprland = { version = "0.4.0-beta.3", default-features = false, features = ["data"] }
 raylib = { version = "5.5.1", features = ["wayland", "opengl_33"] }
 # rustix 0.38 to share the build wayland-backend already requires.
 rustix = { version = "0.38", features = ["fs"] }
+serde_json = "1"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }

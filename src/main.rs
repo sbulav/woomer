@@ -1,12 +1,9 @@
 mod capture;
+mod hypr_ipc;
 
 use std::{env, ffi::CStr, process, thread};
 
 use capture::{Output, Screencopy};
-use hyprland::{
-    data::{CursorPosition, Monitor, Monitors},
-    prelude::*,
-};
 use raylib::{ffi, ffi::SetWindowMonitor, prelude::*};
 
 const SPOTLIGHT_TINT: Color = Color::new(0x00, 0x00, 0x00, 190);
@@ -149,54 +146,23 @@ fn configure_spotlight_shader(
     Ok(uniforms)
 }
 
-/// Look up the fractional scale Hyprland applies to the given output.
-///
-/// A fullscreen surface is sized in *logical* pixels (e.g. 1280x720 at scale
-/// 1.5) but is backed by a device-pixel GL buffer at the monitor's native
-/// resolution (logical * scale = 1920x1080). raylib knows nothing about that
-/// buffer: it sizes both its GL viewport and its projection from the logical
-/// window size. We use this scale to retarget both at the device buffer (see
-/// `use_device_pixel_framebuffer`) and to size the geometry and shader uniforms
-/// in device pixels, so one drawing unit is exactly one device pixel.
-/// GLFW still reports the cursor in logical pixels, so every mouse read is
-/// multiplied by this scale to reach the same space.
-/// (`FLAG_WINDOW_HIGHDPI` would normally surface the device size but is broken
-/// here — it reports a garbage framebuffer.)
-fn output_scale(output_name: &str, monitors: Option<&[Monitor]>) -> f32 {
-    monitors
-        .and_then(|monitors| {
-            monitors
-                .iter()
-                .find(|m| m.name == output_name)
-                .map(|m| m.scale)
-        })
-        .filter(|s| *s > 0.0)
-        .unwrap_or_else(|| {
-            eprintln!("warning: could not determine scale for {output_name}; assuming scale 1.0");
-            1.0
-        })
-}
-
 /// Pick the output the user is actually working on, used when no `--monitor` is
 /// given. Wayland enumeration order is arbitrary, so `outputs[0]` is often an
 /// idle monitor; prefer Hyprland's focused monitor (matched by name to dodge any
-/// logical-vs-device coordinate mismatch between the two libraries), fall back to
+/// logical-vs-device coordinate mismatch between the two sources), fall back to
 /// the output containing the cursor, then to the first enumerated output.
 fn active_output<'a>(
     outputs: &'a [Output],
-    monitors: Option<&[Monitor]>,
-    cursor_position: Option<&CursorPosition>,
+    focused_monitor: Option<&str>,
+    cursor_position: Option<(i32, i32)>,
 ) -> &'a Output {
-    if let Some(monitors) = monitors {
-        if let Some(name) = monitors.iter().find(|m| m.focused).map(|m| &m.name) {
-            if let Some(out) = outputs.iter().find(|o| o.name() == name) {
-                return out;
-            }
+    if let Some(name) = focused_monitor {
+        if let Some(out) = outputs.iter().find(|o| o.name() == name) {
+            return out;
         }
     }
 
-    if let Some(pos) = cursor_position {
-        let (x, y) = (pos.x as i32, pos.y as i32);
+    if let Some((x, y)) = cursor_position {
         if let Some(out) = outputs.iter().find(|o| {
             let g = o.geometry();
             x >= g.x() && x < g.x() + g.width() && y >= g.y() && y < g.y() + g.height()
@@ -209,16 +175,16 @@ fn active_output<'a>(
 }
 
 fn get_initial_cursor_pos_for_output(
-    cursor_position: Option<&CursorPosition>,
+    cursor_position: Option<(i32, i32)>,
     out_x: i32,
     out_y: i32,
     out_w: i32,
     out_h: i32,
 ) -> Option<Vector2> {
-    let pos = cursor_position?;
+    let (x, y) = cursor_position?;
 
-    let local_x = pos.x as f32 - out_x as f32;
-    let local_y = pos.y as f32 - out_y as f32;
+    let local_x = x as f32 - out_x as f32;
+    let local_y = y as f32 - out_y as f32;
 
     Some(Vector2::new(
         local_x.clamp(0.0, out_w as f32),
@@ -343,14 +309,13 @@ fn main() {
         process::exit(1);
     }
 
-    let hyprland_monitors = Monitors::get().ok().map(|monitors| monitors.to_vec());
-    let initial_cursor_position = CursorPosition::get().ok();
+    let initial_cursor_position = hypr_ipc::cursor_position();
 
     let selected_output = match monitor_name {
         None => active_output(
             &outputs,
-            hyprland_monitors.as_deref(),
-            initial_cursor_position.as_ref(),
+            hypr_ipc::focused_monitor().as_deref(),
+            initial_cursor_position,
         ),
         Some(ref name) => outputs
             .iter()
@@ -362,7 +327,7 @@ fn main() {
     };
 
     let spotlight_mouse_position_logical = get_initial_cursor_pos_for_output(
-        initial_cursor_position.as_ref(),
+        initial_cursor_position,
         selected_output.geometry().x(),
         selected_output.geometry().y(),
         selected_output.geometry().width(),
@@ -387,18 +352,26 @@ fn main() {
     // Hyprland always sizes a fullscreen surface to the output's *logical* size
     // (e.g. 1280x720 for a 1920x1080 panel at scale 1.5), so that is the size we
     // request the window at. The real GL buffer behind it is the device size
-    // (logical * scale); we render the whole scene in device pixels and widen the
-    // GL viewport to match each frame (see `output_scale`).
+    // (logical * scale = 1920x1080), but raylib knows nothing about that buffer:
+    // it sizes both its GL viewport and its projection from the logical window
+    // size. (`FLAG_WINDOW_HIGHDPI` would normally surface the device size but is
+    // broken here — it reports a garbage framebuffer.)
     let logical_width = selected_output.geometry().width();
     let logical_height = selected_output.geometry().height();
 
-    // Real device-pixel framebuffer backing the fullscreen surface.
-    let scale = output_scale(selected_output.name(), hyprland_monitors.as_deref());
+    // The output's device-per-logical pixel ratio, taken from Wayland itself
+    // so it does not depend on any compositor-specific IPC. We use it to
+    // retarget raylib's viewport and projection at the device buffer (see
+    // `use_device_pixel_framebuffer`) and to size the geometry and shader
+    // uniforms in device pixels, so one drawing unit is exactly one device
+    // pixel. GLFW still reports the cursor in logical pixels, so every mouse
+    // read is multiplied by this scale to reach the same space.
+    let scale = selected_output.scale();
     let fb_width = (logical_width as f32 * scale).round() as i32;
     let fb_height = (logical_height as f32 * scale).round() as i32;
 
-    // Everything downstream works in device pixels (see `output_scale`), so lift
-    // this initial position out of Hyprland's *logical* `cursorpos` space.
+    // Everything downstream works in device pixels, so lift this initial
+    // position out of Hyprland's *logical* `cursorpos` space.
     let mut spotlight_mouse_position = spotlight_mouse_position_logical * scale;
 
     // Must run before raylib calls glfwInit.
@@ -534,7 +507,7 @@ fn main() {
         let scrolled_amount = rl.get_mouse_wheel_move_v().y;
         let frame_time = rl.get_frame_time().clamp(0.0, MAX_FRAME_TIME);
         // GLFW reports the cursor in the surface's *logical* pixels, while the
-        // scene is in device pixels (see `output_scale`), so lift both the
+        // scene is in device pixels (see where `scale` is set), so lift both the
         // position and the drag delta.
         let mouse_position = rl.get_mouse_position() * scale;
         let mouse_delta = rl.get_mouse_delta() * scale;

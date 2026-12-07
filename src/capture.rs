@@ -62,6 +62,7 @@ impl Geometry {
 pub struct Output {
     name: String,
     geometry: Geometry,
+    scale: f32,
 }
 
 impl Output {
@@ -71,6 +72,12 @@ impl Output {
 
     pub fn geometry(&self) -> &Geometry {
         &self.geometry
+    }
+
+    /// Device pixels per logical pixel, fractional scales included (e.g. 1.5
+    /// for a 1920x1080 panel presented as 1280x720).
+    pub fn scale(&self) -> f32 {
+        self.scale
     }
 }
 
@@ -113,19 +120,48 @@ impl OutputState {
         // No xdg-output: approximate logical size from the mode, the integer
         // scale, and the transform (rotated outputs swap width/height).
         let scale = self.scale.max(1);
-        let (mut width, mut height) = (self.mode_width / scale, self.mode_height / scale);
+        let (width, height) = self.pixel_size();
+        Geometry {
+            x: self.x,
+            y: self.y,
+            width: width / scale,
+            height: height / scale,
+        }
+    }
+
+    /// Current mode in device pixels, oriented the way it appears on screen
+    /// (rotated outputs swap width/height).
+    fn pixel_size(&self) -> (i32, i32) {
         if matches!(
             self.transform,
             Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
         ) {
-            std::mem::swap(&mut width, &mut height);
+            (self.mode_height, self.mode_width)
+        } else {
+            (self.mode_width, self.mode_height)
         }
-        Geometry {
-            x: self.x,
-            y: self.y,
-            width,
-            height,
-        }
+    }
+
+    fn scale(&self) -> f32 {
+        let logical_width = if self.has_logical {
+            self.logical_width
+        } else {
+            0
+        };
+        output_scale(self.pixel_size().0, logical_width, self.scale)
+    }
+}
+
+/// Device pixels per logical pixel for an output. `wl_output.scale` is an
+/// integer (a 1.5x output reports 2), so the real — possibly fractional —
+/// scale is the ratio of the mode width to the xdg-output logical width. Falls
+/// back to the integer scale when either is unknown (`logical_width` is 0
+/// without xdg-output).
+fn output_scale(pixel_width: i32, logical_width: i32, integer_scale: i32) -> f32 {
+    if pixel_width > 0 && logical_width > 0 {
+        pixel_width as f32 / logical_width as f32
+    } else {
+        integer_scale.max(1) as f32
     }
 }
 
@@ -191,6 +227,7 @@ impl Screencopy {
             .map(|output| Output {
                 name: output.resolved_name(),
                 geometry: output.geometry(),
+                scale: output.scale(),
             })
             .collect()
     }
@@ -672,6 +709,21 @@ wayland_client::delegate_noop!(State: ignore ZxdgOutputManagerV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_scale_is_the_mode_to_logical_ratio() {
+        assert_eq!(output_scale(3840, 1920, 2), 2.0);
+        assert_eq!(output_scale(1920, 1920, 1), 1.0);
+        // Fractional: wl_output rounds 1.5 up to 2, the ratio does not.
+        assert_eq!(output_scale(1920, 1280, 2), 1.5);
+    }
+
+    #[test]
+    fn output_scale_falls_back_to_the_integer_scale() {
+        assert_eq!(output_scale(3840, 0, 2), 2.0, "no xdg-output");
+        assert_eq!(output_scale(0, 1920, 2), 2.0, "no current mode");
+        assert_eq!(output_scale(0, 0, 0), 1.0, "never below 1");
+    }
 
     /// One pixel, as it sits in memory for the given format.
     fn convert(bytes: [u8; 4], format: ShmFormat) -> [u8; 4] {
