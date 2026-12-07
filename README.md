@@ -35,9 +35,9 @@ This fork carries the following fixes on top of upstream:
 | <kbd>Ctrl</kbd> + <kbd>SHIFT</kbd> + Scroll wheel         | Change the radius of the flashlight.         |
 
 ## HiDPI Displays
-woomer is a native Wayland client and sizes itself from the output's current
-mode, so scaled outputs (fractional scales included) need no extra
-configuration.
+woomer is a native Wayland client: it captures the output at its full
+resolution and draws that image across whatever framebuffer the compositor gives
+its window, so scaled outputs need no extra configuration.
 
 Earlier versions of this README asked Hyprland users to set
 `xwayland { force_zero_scaling = true }` and `GDK_SCALE`. Those only affect

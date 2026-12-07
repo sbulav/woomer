@@ -11,10 +11,10 @@ const SPOTLIGHT_UNIT_RADIUS: f32 = 100.0;
 const MAX_FRAME_TIME: f32 = 1.0 / 15.0;
 const ANIMATION_EPSILON: f32 = 0.001;
 const STROKE_COLOR: Color = Color::new(230, 41, 55, 255);
-// Logical pixels; multiplied by the output scale into device pixels.
+// Logical pixels; multiplied by the pixel ratio into image pixels.
 const STROKE_BASE_THICKNESS: f32 = 4.0;
 const STROKE_FADE_SECONDS: f64 = 3.0;
-// Skip points closer than this (device pixels) to keep strokes sparse.
+// Skip points closer than this (image pixels) to keep strokes sparse.
 const STROKE_MIN_SEGMENT_LENGTH: f32 = 2.0;
 const POINTER_DOT_RADIUS_FACTOR: f32 = 2.5;
 #[cfg(feature = "dev")]
@@ -115,7 +115,7 @@ fn load_rgba_texture(data: &mut [u8], width: u32, height: u32) -> Result<Texture
 
 fn configure_spotlight_shader(
     shader: &mut Shader,
-    framebuffer_size: Vector2,
+    image_size: Vector2,
 ) -> Result<SpotlightUniforms, String> {
     if !shader.is_shader_valid() {
         return Err("spotlight shader failed to compile or link".to_string());
@@ -141,7 +141,7 @@ fn configure_spotlight_shader(
     if texture_size < 0 {
         return Err("spotlight shader is missing uniform textureSize".to_string());
     }
-    shader.set_shader_value(texture_size, framebuffer_size);
+    shader.set_shader_value(texture_size, image_size);
 
     Ok(uniforms)
 }
@@ -199,6 +199,9 @@ const GLFW_WAYLAND_LIBDECOR: i32 = 0x0005_3001;
 const GLFW_WAYLAND_DISABLE_LIBDECOR: i32 = 0x0003_8002;
 extern "C" {
     fn glfwInitHint(hint: i32, value: i32);
+    fn glfwGetCurrentContext() -> *mut std::ffi::c_void;
+    fn glfwGetWindowSize(window: *mut std::ffi::c_void, width: *mut i32, height: *mut i32);
+    fn glfwGetFramebufferSize(window: *mut std::ffi::c_void, width: *mut i32, height: *mut i32);
 }
 
 // No-op shims for GLFW's joystick API. raylib force-initializes the joystick
@@ -233,37 +236,83 @@ pub extern "C" fn glfwUpdateGamepadMappings(_mappings: *const std::ffi::c_char) 
     0
 }
 
-/// Device pixels per logical pixel on each axis. The axes are kept separate
+/// Image pixels per logical pixel on each axis. The axes are kept separate
 /// because the compositor rounds a fractionally scaled logical size per axis
 /// (1366x768 at 1.25 is 1093x614), so the two ratios can differ slightly; a
 /// single shared factor would map the far edge of one axis a pixel short.
-fn device_pixel_ratio(logical: (i32, i32), device: (i32, i32)) -> Vector2 {
-    let axis = |logical: i32, device: i32| {
-        if logical > 0 && device > 0 {
-            device as f32 / logical as f32
+fn pixel_ratio(logical: (i32, i32), image: (i32, i32)) -> Vector2 {
+    let axis = |logical: i32, image: i32| {
+        if logical > 0 && image > 0 {
+            image as f32 / logical as f32
         } else {
             1.0
         }
     };
-    Vector2::new(axis(logical.0, device.0), axis(logical.1, device.1))
+    Vector2::new(axis(logical.0, image.0), axis(logical.1, image.1))
+}
+
+/// A size GLFW reported, or `fallback` while it has none to give.
+fn size_or(reported: (i32, i32), fallback: (i32, i32)) -> (i32, i32) {
+    if reported.0 > 0 && reported.1 > 0 {
+        reported
+    } else {
+        fallback
+    }
+}
+
+/// The window as GLFW has it right now.
+struct WindowSize {
+    /// Surface size in logical pixels, the space the cursor is reported in.
+    logical: (i32, i32),
+    /// The GL framebuffer behind the surface.
+    framebuffer: (i32, i32),
+}
+
+/// Ask GLFW for the window's sizes. raylib tracks neither usefully here: it
+/// knows only the logical size, and `FLAG_WINDOW_HIGHDPI` reports a garbage
+/// framebuffer on this backend. The compositor can reconfigure the surface at
+/// any time (the fullscreen configure and the output scale both arrive after
+/// the window is created), so this is read every frame rather than cached.
+fn window_size() -> Option<WindowSize> {
+    let window = unsafe { glfwGetCurrentContext() };
+    if window.is_null() {
+        return None;
+    }
+
+    let mut logical = (0, 0);
+    let mut framebuffer = (0, 0);
+    unsafe {
+        glfwGetWindowSize(window, &mut logical.0, &mut logical.1);
+        glfwGetFramebufferSize(window, &mut framebuffer.0, &mut framebuffer.1);
+    }
+    Some(WindowSize {
+        logical,
+        framebuffer,
+    })
 }
 
 // raylib sizes both its GL viewport and its projection from the window's
-// *logical* size, but the framebuffer behind a fullscreen Wayland surface is
-// the output's device size (logical times the output scale). Widening only the
-// viewport (as the drawing code used to) leaves the projection covering the
-// logical size, which scales every coordinate up by the output scale and
-// pushes all but the top-left corner of the scene off screen. Widen both so
-// one drawing unit is exactly one device pixel.
-fn use_device_pixel_framebuffer(fb_width: i32, fb_height: i32) {
+// *logical* size, but the framebuffer behind a scaled Wayland surface is
+// larger. Widening only the viewport (as the drawing code used to) leaves the
+// projection covering the logical size, which blows the scene up by the output
+// scale and pushes all but one corner of it off screen.
+//
+// So both are set here: the viewport covers the real framebuffer and the
+// projection covers the captured image, making one drawing unit one image
+// pixel. Normally the two sizes are equal and the image lands 1:1 on device
+// pixels. They can differ slightly (GLFW truncates a fractionally scaled
+// framebuffer where the compositor rounds, so 614 logical rows at 1.25 give
+// 767 device rows for a 768-row output); the image is then fitted to the
+// framebuffer instead of being cropped.
+fn map_image_to_framebuffer(framebuffer: (i32, i32), image: (i32, i32)) {
     const RL_PROJECTION: i32 = 0x1701;
     const RL_MODELVIEW: i32 = 0x1700;
 
     unsafe {
-        ffi::rlViewport(0, 0, fb_width, fb_height);
+        ffi::rlViewport(0, 0, framebuffer.0, framebuffer.1);
         ffi::rlMatrixMode(RL_PROJECTION);
         ffi::rlLoadIdentity();
-        ffi::rlOrtho(0.0, fb_width as f64, fb_height as f64, 0.0, 0.0, 1.0);
+        ffi::rlOrtho(0.0, image.0 as f64, image.1 as f64, 0.0, 0.0, 1.0);
         // Leave the modelview selected (and untouched) so `begin_mode2D`'s
         // camera matrix stays in effect.
         ffi::rlMatrixMode(RL_MODELVIEW);
@@ -365,35 +414,21 @@ fn main() {
             .expect("failed to capture output")
     });
 
-    // Hyprland always sizes a fullscreen surface to the output's *logical* size
-    // (e.g. 1280x720 for a 1920x1080 panel at scale 1.5), so that is the size we
-    // request the window at. The real GL buffer behind it is the device size
-    // (logical * scale = 1920x1080), but raylib knows nothing about that buffer:
-    // it sizes both its GL viewport and its projection from the logical window
-    // size. (`FLAG_WINDOW_HIGHDPI` would normally surface the device size but is
-    // broken here — it reports a garbage framebuffer.)
-    let logical_width = selected_output.geometry().width();
-    let logical_height = selected_output.geometry().height();
-
-    // The device size comes from Wayland itself, so it does not depend on any
-    // compositor-specific IPC. We retarget raylib's viewport and projection at
-    // that buffer (see `use_device_pixel_framebuffer`) and size the geometry
-    // and shader uniforms in device pixels, so one drawing unit is exactly one
-    // device pixel. GLFW still reports the cursor in logical pixels, so every
-    // mouse read is multiplied by `pixel_ratio` to reach the same space.
-    let (fb_width, fb_height) = selected_output.device_size();
-    let pixel_ratio = device_pixel_ratio((logical_width, logical_height), (fb_width, fb_height));
-
-    // Everything downstream works in device pixels, so lift this initial
-    // position out of Hyprland's *logical* `cursorpos` space.
-    let mut spotlight_mouse_position = spotlight_mouse_position_logical * pixel_ratio;
+    // A fullscreen surface is sized in the output's *logical* pixels (e.g.
+    // 1280x720 for a 1920x1080 panel at scale 1.5), so that is the size we
+    // request the window at. The compositor has the final say; the sizes that
+    // actually result are read back from GLFW every frame (`window_size`).
+    let logical_size = (
+        selected_output.geometry().width(),
+        selected_output.geometry().height(),
+    );
 
     // Must run before raylib calls glfwInit.
     unsafe { glfwInitHint(GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR) };
 
     let (mut rl, thread) = raylib::init()
         .title(env!("CARGO_BIN_NAME"))
-        .size(logical_width, logical_height)
+        .size(logical_size.0, logical_size.1)
         .transparent()
         .undecorated()
         .fullscreen()
@@ -414,8 +449,7 @@ fn main() {
 
     // The capture arrives at the output's full device-pixel resolution (e.g.
     // 3840x2560 for a 1920x1280 logical surface at scale 2). We keep that
-    // full-res texture for crisp zooming and draw it across the whole
-    // device-pixel framebuffer.
+    // full-res texture for crisp zooming.
     let (capture_width, capture_height, mut raw_pixels) = capture_thread
         .join()
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -427,10 +461,19 @@ fn main() {
         });
     drop(raw_pixels);
 
-    // Draw the full-resolution capture across the entire device framebuffer so
-    // it fills the screen and stays sharp.
-    let texture_src = Rectangle::new(0.0, 0.0, capture_width as f32, capture_height as f32);
-    let texture_dst = Rectangle::new(0.0, 0.0, fb_width as f32, fb_height as f32);
+    // Everything is laid out in the capture's own pixels: the geometry, the
+    // shader uniforms and every mouse coordinate. The capture is the one size
+    // known exactly, and it is what the user is looking at. Each frame maps
+    // that space onto whatever framebuffer the window really has (see
+    // `map_image_to_framebuffer`), and lifts GLFW's logical cursor
+    // coordinates into it with `pixel_ratio`.
+    let image_size = (screenshot_texture.width, screenshot_texture.height);
+    let texture_src = Rectangle::new(0.0, 0.0, image_size.0 as f32, image_size.1 as f32);
+    let texture_dst = texture_src;
+
+    // Hyprland reports the cursor in the output's *logical* space.
+    let mut spotlight_mouse_position =
+        spotlight_mouse_position_logical * pixel_ratio(logical_size, image_size);
 
     #[cfg(feature = "dev")]
     let mut spotlight_shader = rl.load_shader(&thread, None, Some(DEV_SPOTLIGHT_SHADER_PATH));
@@ -445,7 +488,7 @@ fn main() {
     };
 
     let mut delta_scale = 0.0f32;
-    // Device pixels, like every other mouse coordinate. GLFW reports (0, 0)
+    // Image pixels, like every other mouse coordinate. GLFW reports (0, 0)
     // until the first motion event, so seed from the compositor's cursor.
     let mut scale_pivot = spotlight_mouse_position;
     let mut velocity = Vector2::default();
@@ -453,11 +496,10 @@ fn main() {
     let mut spotlight_radius_multiplier_delta = 0.0f32;
     let mut spotlight_opacity = 0.0f32;
     let mut strokes: Vec<Stroke> = Vec::new();
-    let stroke_thickness_device = STROKE_BASE_THICKNESS * pixel_ratio.x;
 
     let spotlight_uniforms = configure_spotlight_shader(
         &mut spotlight_shader,
-        Vector2::new(fb_width as f32, fb_height as f32),
+        Vector2::new(image_size.0 as f32, image_size.1 as f32),
     )
     .unwrap_or_else(|error| {
         eprintln!("{error}");
@@ -469,9 +511,11 @@ fn main() {
     // Draw one fully-populated frame immediately so the first visible frame
     // is the screenshot, not an empty/unstyled window.
     {
+        let framebuffer =
+            window_size().map_or(image_size, |window| size_or(window.framebuffer, image_size));
         let mut d = rl.begin_drawing(&thread);
         let mut mode2d = d.begin_mode2D(rl_camera);
-        use_device_pixel_framebuffer(fb_width, fb_height);
+        map_image_to_framebuffer(framebuffer, image_size);
         mode2d.clear_background(Color::get_color(0));
         mode2d.draw_texture_pro(
             &screenshot_texture,
@@ -503,7 +547,7 @@ fn main() {
                 rl.load_shader(&thread, None, Some(DEV_SPOTLIGHT_SHADER_PATH));
             match configure_spotlight_shader(
                 &mut reloaded_shader,
-                Vector2::new(fb_width as f32, fb_height as f32),
+                Vector2::new(image_size.0 as f32, image_size.1 as f32),
             ) {
                 Ok(uniforms) => {
                     spotlight_shader = reloaded_shader;
@@ -520,11 +564,21 @@ fn main() {
 
         let scrolled_amount = rl.get_mouse_wheel_move_v().y;
         let frame_time = rl.get_frame_time().clamp(0.0, MAX_FRAME_TIME);
+        let window = window_size();
+        let framebuffer = window
+            .as_ref()
+            .map_or(image_size, |window| size_or(window.framebuffer, image_size));
         // GLFW reports the cursor in the surface's *logical* pixels, while the
-        // scene is in device pixels (see where `pixel_ratio` is set), so lift
-        // both the position and the drag delta.
-        let mouse_position = rl.get_mouse_position() * pixel_ratio;
-        let mouse_delta = rl.get_mouse_delta() * pixel_ratio;
+        // scene is in image pixels, so lift both the position and the drag
+        // delta.
+        let ratio = pixel_ratio(
+            window
+                .as_ref()
+                .map_or(logical_size, |window| size_or(window.logical, logical_size)),
+            image_size,
+        );
+        let mouse_position = rl.get_mouse_position() * ratio;
+        let mouse_delta = rl.get_mouse_delta() * ratio;
 
         let target_opacity = if enable_spotlight {
             SPOTLIGHT_TINT.a as f32 / 255.0
@@ -637,7 +691,7 @@ fn main() {
 
         let mut d = rl.begin_drawing(&thread);
         let mut mode2d = d.begin_mode2D(rl_camera);
-        use_device_pixel_framebuffer(fb_width, fb_height);
+        map_image_to_framebuffer(framebuffer, image_size);
         mode2d.clear_background(Color::get_color(0));
 
         if enable_spotlight || spotlight_opacity > 0.001 {
@@ -686,7 +740,7 @@ fn main() {
         }
 
         // Constant on-screen thickness regardless of zoom.
-        let thickness = stroke_thickness_device / rl_camera.zoom;
+        let thickness = STROKE_BASE_THICKNESS * ratio.x / rl_camera.zoom;
         for stroke in &strokes {
             let color = STROKE_COLOR.alpha(stroke_alpha(now, stroke.released_at));
             if let [point] = stroke.points.as_slice() {
@@ -725,22 +779,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_pixel_ratio_is_per_axis() {
+    fn pixel_ratio_is_per_axis() {
         assert_eq!(
-            device_pixel_ratio((1920, 1280), (3840, 2560)),
+            pixel_ratio((1920, 1280), (3840, 2560)),
             Vector2::new(2.0, 2.0)
         );
         // 1.25x: the logical size rounds up in x and down in y, so only
-        // per-axis ratios map the logical far corner onto the device one.
-        let ratio = device_pixel_ratio((1093, 614), (1366, 768));
+        // per-axis ratios map the logical far corner onto the image's.
+        let ratio = pixel_ratio((1093, 614), (1366, 768));
         assert!((1093.0 * ratio.x - 1366.0).abs() < 0.01);
         assert!((614.0 * ratio.y - 768.0).abs() < 0.01);
         assert_ne!(ratio.x, ratio.y);
     }
 
     #[test]
-    fn device_pixel_ratio_of_an_unknown_size_is_one() {
-        assert_eq!(device_pixel_ratio((0, 0), (0, 0)), Vector2::new(1.0, 1.0));
+    fn pixel_ratio_of_an_unknown_size_is_one() {
+        assert_eq!(pixel_ratio((0, 0), (0, 0)), Vector2::new(1.0, 1.0));
+        assert_eq!(pixel_ratio((1920, 0), (3840, 2560)).y, 1.0);
+    }
+
+    #[test]
+    fn size_or_keeps_a_reported_size_and_replaces_a_missing_one() {
+        // GLFW's framebuffer may legitimately differ from the fallback.
+        assert_eq!(size_or((1366, 767), (1366, 768)), (1366, 767));
+        assert_eq!(size_or((0, 0), (1366, 768)), (1366, 768));
+        assert_eq!(size_or((1366, 0), (1366, 768)), (1366, 768));
     }
 
     #[test]

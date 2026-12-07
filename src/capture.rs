@@ -62,7 +62,6 @@ impl Geometry {
 pub struct Output {
     name: String,
     geometry: Geometry,
-    device_size: (i32, i32),
 }
 
 impl Output {
@@ -72,13 +71,6 @@ impl Output {
 
     pub fn geometry(&self) -> &Geometry {
         &self.geometry
-    }
-
-    /// Size in device pixels as `(width, height)`, oriented the way the output
-    /// appears on screen. `geometry()` is the same area in logical pixels; the
-    /// two differ by the output scale (e.g. 1920x1080 against 1280x720 at 1.5).
-    pub fn device_size(&self) -> (i32, i32) {
-        self.device_size
     }
 }
 
@@ -121,15 +113,6 @@ impl OutputState {
     fn pixel_size(&self) -> (i32, i32) {
         oriented_size((self.mode_width, self.mode_height), self.transform)
     }
-
-    fn device_size(&self) -> (i32, i32) {
-        let logical = self.geometry();
-        device_size(
-            self.pixel_size(),
-            (logical.width, logical.height),
-            self.scale,
-        )
-    }
 }
 
 /// A mode as it appears on screen: outputs rotated by a quarter turn swap
@@ -158,21 +141,6 @@ fn logical_size(
             let scale = integer_scale.max(1);
             (pixel_size.0 / scale, pixel_size.1 / scale)
         }
-    }
-}
-
-/// Size of an output in device pixels. The current mode is exact at any scale;
-/// deriving it as `logical * scale` is not, because `wl_output.scale` is an
-/// integer (a 1.5x output reports 2) and a fractional scale recovered from the
-/// logical size carries the compositor's rounding (1366x768 at 1.25 is
-/// 1093x614 logical, and 614 * 1366 / 1093 rounds to 767). Only an output that
-/// reported no mode falls back to the logical size times the integer scale.
-fn device_size(mode: (i32, i32), logical: (i32, i32), integer_scale: i32) -> (i32, i32) {
-    if mode.0 > 0 && mode.1 > 0 {
-        mode
-    } else {
-        let scale = integer_scale.max(1);
-        (logical.0 * scale, logical.1 * scale)
     }
 }
 
@@ -238,7 +206,6 @@ impl Screencopy {
             .map(|output| Output {
                 name: output.resolved_name(),
                 geometry: output.geometry(),
-                device_size: output.device_size(),
             })
             .collect()
     }
@@ -715,21 +682,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_size_is_the_current_mode() {
-        assert_eq!(device_size((3840, 2560), (1920, 1280), 2), (3840, 2560));
-        // Fractional: wl_output rounds 1.5 up to 2, the mode is unaffected.
-        assert_eq!(device_size((1920, 1080), (1280, 720), 2), (1920, 1080));
-        // 1.25x, where the logical size rounds differently on each axis.
-        assert_eq!(device_size((1366, 768), (1093, 614), 2), (1366, 768));
-    }
-
-    #[test]
-    fn device_size_without_a_mode_is_logical_times_integer_scale() {
-        assert_eq!(device_size((0, 0), (1920, 1280), 2), (3840, 2560));
-        assert_eq!(device_size((0, 0), (1920, 1080), 0), (1920, 1080));
-    }
-
-    #[test]
     fn quarter_turn_transforms_swap_the_mode() {
         for transform in [
             Transform::Normal,
@@ -750,16 +702,6 @@ mod tests {
     }
 
     #[test]
-    fn rotated_fractional_output_keeps_its_exact_device_size() {
-        // 2560x1440 turned 90 degrees at 1.5x: 960x1707 logical, and 1707 * 1.5
-        // would round to 2561.
-        let pixel_size = oriented_size((2560, 1440), Transform::_90);
-        let logical = logical_size(Some((960, 1707)), pixel_size, 2);
-        assert_eq!(logical, (960, 1707));
-        assert_eq!(device_size(pixel_size, logical, 2), (1440, 2560));
-    }
-
-    #[test]
     fn logical_size_prefers_the_xdg_output_report() {
         assert_eq!(
             logical_size(Some((1280, 720)), (1920, 1080), 2),
@@ -773,6 +715,9 @@ mod tests {
         // A position event alone, or an empty size, must not yield 0x0.
         assert_eq!(logical_size(Some((0, 0)), (3840, 2160), 2), (1920, 1080));
         assert_eq!(logical_size(None, (1920, 1080), 0), (1920, 1080));
+        // A rotated output divides its on-screen (swapped) mode.
+        let on_screen = oriented_size((2560, 1440), Transform::_90);
+        assert_eq!(logical_size(None, on_screen, 2), (720, 1280));
     }
 
     /// One pixel, as it sits in memory for the given format.
