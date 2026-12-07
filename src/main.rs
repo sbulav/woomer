@@ -233,12 +233,28 @@ pub extern "C" fn glfwUpdateGamepadMappings(_mappings: *const std::ffi::c_char) 
     0
 }
 
+/// Device pixels per logical pixel on each axis. The axes are kept separate
+/// because the compositor rounds a fractionally scaled logical size per axis
+/// (1366x768 at 1.25 is 1093x614), so the two ratios can differ slightly; a
+/// single shared factor would map the far edge of one axis a pixel short.
+fn device_pixel_ratio(logical: (i32, i32), device: (i32, i32)) -> Vector2 {
+    let axis = |logical: i32, device: i32| {
+        if logical > 0 && device > 0 {
+            device as f32 / logical as f32
+        } else {
+            1.0
+        }
+    };
+    Vector2::new(axis(logical.0, device.0), axis(logical.1, device.1))
+}
+
 // raylib sizes both its GL viewport and its projection from the window's
 // *logical* size, but the framebuffer behind a fullscreen Wayland surface is
-// `logical * scale` device pixels. Widening only the viewport (as the drawing
-// code used to) leaves the projection covering the logical size, which scales
-// every coordinate up by `scale` and pushes all but the top-left corner of the
-// scene off screen. Widen both so one drawing unit is exactly one device pixel.
+// the output's device size (logical times the output scale). Widening only the
+// viewport (as the drawing code used to) leaves the projection covering the
+// logical size, which scales every coordinate up by the output scale and
+// pushes all but the top-left corner of the scene off screen. Widen both so
+// one drawing unit is exactly one device pixel.
 fn use_device_pixel_framebuffer(fb_width: i32, fb_height: i32) {
     const RL_PROJECTION: i32 = 0x1701;
     const RL_MODELVIEW: i32 = 0x1700;
@@ -359,20 +375,18 @@ fn main() {
     let logical_width = selected_output.geometry().width();
     let logical_height = selected_output.geometry().height();
 
-    // The output's device-per-logical pixel ratio, taken from Wayland itself
-    // so it does not depend on any compositor-specific IPC. We use it to
-    // retarget raylib's viewport and projection at the device buffer (see
-    // `use_device_pixel_framebuffer`) and to size the geometry and shader
-    // uniforms in device pixels, so one drawing unit is exactly one device
-    // pixel. GLFW still reports the cursor in logical pixels, so every mouse
-    // read is multiplied by this scale to reach the same space.
-    let scale = selected_output.scale();
-    let fb_width = (logical_width as f32 * scale).round() as i32;
-    let fb_height = (logical_height as f32 * scale).round() as i32;
+    // The device size comes from Wayland itself, so it does not depend on any
+    // compositor-specific IPC. We retarget raylib's viewport and projection at
+    // that buffer (see `use_device_pixel_framebuffer`) and size the geometry
+    // and shader uniforms in device pixels, so one drawing unit is exactly one
+    // device pixel. GLFW still reports the cursor in logical pixels, so every
+    // mouse read is multiplied by `pixel_ratio` to reach the same space.
+    let (fb_width, fb_height) = selected_output.device_size();
+    let pixel_ratio = device_pixel_ratio((logical_width, logical_height), (fb_width, fb_height));
 
     // Everything downstream works in device pixels, so lift this initial
     // position out of Hyprland's *logical* `cursorpos` space.
-    let mut spotlight_mouse_position = spotlight_mouse_position_logical * scale;
+    let mut spotlight_mouse_position = spotlight_mouse_position_logical * pixel_ratio;
 
     // Must run before raylib calls glfwInit.
     unsafe { glfwInitHint(GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR) };
@@ -439,7 +453,7 @@ fn main() {
     let mut spotlight_radius_multiplier_delta = 0.0f32;
     let mut spotlight_opacity = 0.0f32;
     let mut strokes: Vec<Stroke> = Vec::new();
-    let stroke_thickness_device = STROKE_BASE_THICKNESS * scale;
+    let stroke_thickness_device = STROKE_BASE_THICKNESS * pixel_ratio.x;
 
     let spotlight_uniforms = configure_spotlight_shader(
         &mut spotlight_shader,
@@ -507,10 +521,10 @@ fn main() {
         let scrolled_amount = rl.get_mouse_wheel_move_v().y;
         let frame_time = rl.get_frame_time().clamp(0.0, MAX_FRAME_TIME);
         // GLFW reports the cursor in the surface's *logical* pixels, while the
-        // scene is in device pixels (see where `scale` is set), so lift both the
-        // position and the drag delta.
-        let mouse_position = rl.get_mouse_position() * scale;
-        let mouse_delta = rl.get_mouse_delta() * scale;
+        // scene is in device pixels (see where `pixel_ratio` is set), so lift
+        // both the position and the drag delta.
+        let mouse_position = rl.get_mouse_position() * pixel_ratio;
+        let mouse_delta = rl.get_mouse_delta() * pixel_ratio;
 
         let target_opacity = if enable_spotlight {
             SPOTLIGHT_TINT.a as f32 / 255.0
@@ -709,6 +723,25 @@ OPTIONS:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_pixel_ratio_is_per_axis() {
+        assert_eq!(
+            device_pixel_ratio((1920, 1280), (3840, 2560)),
+            Vector2::new(2.0, 2.0)
+        );
+        // 1.25x: the logical size rounds up in x and down in y, so only
+        // per-axis ratios map the logical far corner onto the device one.
+        let ratio = device_pixel_ratio((1093, 614), (1366, 768));
+        assert!((1093.0 * ratio.x - 1366.0).abs() < 0.01);
+        assert!((614.0 * ratio.y - 768.0).abs() < 0.01);
+        assert_ne!(ratio.x, ratio.y);
+    }
+
+    #[test]
+    fn device_pixel_ratio_of_an_unknown_size_is_one() {
+        assert_eq!(device_pixel_ratio((0, 0), (0, 0)), Vector2::new(1.0, 1.0));
+    }
 
     #[test]
     fn exponential_approach_does_not_overshoot() {

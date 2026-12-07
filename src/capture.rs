@@ -62,7 +62,7 @@ impl Geometry {
 pub struct Output {
     name: String,
     geometry: Geometry,
-    scale: f32,
+    device_size: (i32, i32),
 }
 
 impl Output {
@@ -74,10 +74,11 @@ impl Output {
         &self.geometry
     }
 
-    /// Device pixels per logical pixel, fractional scales included (e.g. 1.5
-    /// for a 1920x1080 panel presented as 1280x720).
-    pub fn scale(&self) -> f32 {
-        self.scale
+    /// Size in device pixels as `(width, height)`, oriented the way the output
+    /// appears on screen. `geometry()` is the same area in logical pixels; the
+    /// two differ by the output scale (e.g. 1920x1080 against 1280x720 at 1.5).
+    pub fn device_size(&self) -> (i32, i32) {
+        self.device_size
     }
 }
 
@@ -92,12 +93,10 @@ struct OutputState {
     y: i32,
     mode_width: i32,
     mode_height: i32,
-    // From xdg-output; authoritative when the compositor provides it.
-    logical_x: i32,
-    logical_y: i32,
-    logical_width: i32,
-    logical_height: i32,
-    has_logical: bool,
+    // From xdg-output; authoritative when the compositor provides it. The two
+    // arrive as separate events, so either can be missing on its own.
+    logical_position: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
 }
 
 impl OutputState {
@@ -108,60 +107,72 @@ impl OutputState {
     }
 
     fn geometry(&self) -> Geometry {
-        if self.has_logical {
-            return Geometry {
-                x: self.logical_x,
-                y: self.logical_y,
-                width: self.logical_width,
-                height: self.logical_height,
-            };
-        }
-
-        // No xdg-output: approximate logical size from the mode, the integer
-        // scale, and the transform (rotated outputs swap width/height).
-        let scale = self.scale.max(1);
-        let (width, height) = self.pixel_size();
+        let (x, y) = self.logical_position.unwrap_or((self.x, self.y));
+        let (width, height) = logical_size(self.logical_size, self.pixel_size(), self.scale);
         Geometry {
-            x: self.x,
-            y: self.y,
-            width: width / scale,
-            height: height / scale,
+            x,
+            y,
+            width,
+            height,
         }
     }
 
-    /// Current mode in device pixels, oriented the way it appears on screen
-    /// (rotated outputs swap width/height).
+    /// Current mode in device pixels, oriented the way it appears on screen.
     fn pixel_size(&self) -> (i32, i32) {
-        if matches!(
-            self.transform,
-            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
-        ) {
-            (self.mode_height, self.mode_width)
-        } else {
-            (self.mode_width, self.mode_height)
-        }
+        oriented_size((self.mode_width, self.mode_height), self.transform)
     }
 
-    fn scale(&self) -> f32 {
-        let logical_width = if self.has_logical {
-            self.logical_width
-        } else {
-            0
-        };
-        output_scale(self.pixel_size().0, logical_width, self.scale)
+    fn device_size(&self) -> (i32, i32) {
+        let logical = self.geometry();
+        device_size(
+            self.pixel_size(),
+            (logical.width, logical.height),
+            self.scale,
+        )
     }
 }
 
-/// Device pixels per logical pixel for an output. `wl_output.scale` is an
-/// integer (a 1.5x output reports 2), so the real — possibly fractional —
-/// scale is the ratio of the mode width to the xdg-output logical width. Falls
-/// back to the integer scale when either is unknown (`logical_width` is 0
-/// without xdg-output).
-fn output_scale(pixel_width: i32, logical_width: i32, integer_scale: i32) -> f32 {
-    if pixel_width > 0 && logical_width > 0 {
-        pixel_width as f32 / logical_width as f32
+/// A mode as it appears on screen: outputs rotated by a quarter turn swap
+/// width and height.
+fn oriented_size(mode: (i32, i32), transform: Transform) -> (i32, i32) {
+    if matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    ) {
+        (mode.1, mode.0)
     } else {
-        integer_scale.max(1) as f32
+        mode
+    }
+}
+
+/// Logical size of an output: what xdg-output reported, or, without a usable
+/// report, the on-screen mode divided by the integer scale as an approximation.
+fn logical_size(
+    reported: Option<(i32, i32)>,
+    pixel_size: (i32, i32),
+    integer_scale: i32,
+) -> (i32, i32) {
+    match reported {
+        Some((width, height)) if width > 0 && height > 0 => (width, height),
+        _ => {
+            let scale = integer_scale.max(1);
+            (pixel_size.0 / scale, pixel_size.1 / scale)
+        }
+    }
+}
+
+/// Size of an output in device pixels. The current mode is exact at any scale;
+/// deriving it as `logical * scale` is not, because `wl_output.scale` is an
+/// integer (a 1.5x output reports 2) and a fractional scale recovered from the
+/// logical size carries the compositor's rounding (1366x768 at 1.25 is
+/// 1093x614 logical, and 614 * 1366 / 1093 rounds to 767). Only an output that
+/// reported no mode falls back to the logical size times the integer scale.
+fn device_size(mode: (i32, i32), logical: (i32, i32), integer_scale: i32) -> (i32, i32) {
+    if mode.0 > 0 && mode.1 > 0 {
+        mode
+    } else {
+        let scale = integer_scale.max(1);
+        (logical.0 * scale, logical.1 * scale)
     }
 }
 
@@ -227,7 +238,7 @@ impl Screencopy {
             .map(|output| Output {
                 name: output.resolved_name(),
                 geometry: output.geometry(),
-                scale: output.scale(),
+                device_size: output.device_size(),
             })
             .collect()
     }
@@ -553,11 +564,8 @@ impl Dispatch<WlRegistry, ()> for State {
                     y: 0,
                     mode_width: 0,
                     mode_height: 0,
-                    logical_x: 0,
-                    logical_y: 0,
-                    logical_width: 0,
-                    logical_height: 0,
-                    has_logical: false,
+                    logical_position: None,
+                    logical_size: None,
                 });
             }
             _ => {}
@@ -634,14 +642,10 @@ impl Dispatch<ZxdgOutputV1, ()> for State {
 
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                entry.logical_x = x;
-                entry.logical_y = y;
-                entry.has_logical = true;
+                entry.logical_position = Some((x, y));
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
-                entry.logical_width = width;
-                entry.logical_height = height;
-                entry.has_logical = true;
+                entry.logical_size = Some((width, height));
             }
             zxdg_output_v1::Event::Name { name } => {
                 // Prefer the wl_output v4 name; older compositors only send this one.
@@ -711,18 +715,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn output_scale_is_the_mode_to_logical_ratio() {
-        assert_eq!(output_scale(3840, 1920, 2), 2.0);
-        assert_eq!(output_scale(1920, 1920, 1), 1.0);
-        // Fractional: wl_output rounds 1.5 up to 2, the ratio does not.
-        assert_eq!(output_scale(1920, 1280, 2), 1.5);
+    fn device_size_is_the_current_mode() {
+        assert_eq!(device_size((3840, 2560), (1920, 1280), 2), (3840, 2560));
+        // Fractional: wl_output rounds 1.5 up to 2, the mode is unaffected.
+        assert_eq!(device_size((1920, 1080), (1280, 720), 2), (1920, 1080));
+        // 1.25x, where the logical size rounds differently on each axis.
+        assert_eq!(device_size((1366, 768), (1093, 614), 2), (1366, 768));
     }
 
     #[test]
-    fn output_scale_falls_back_to_the_integer_scale() {
-        assert_eq!(output_scale(3840, 0, 2), 2.0, "no xdg-output");
-        assert_eq!(output_scale(0, 1920, 2), 2.0, "no current mode");
-        assert_eq!(output_scale(0, 0, 0), 1.0, "never below 1");
+    fn device_size_without_a_mode_is_logical_times_integer_scale() {
+        assert_eq!(device_size((0, 0), (1920, 1280), 2), (3840, 2560));
+        assert_eq!(device_size((0, 0), (1920, 1080), 0), (1920, 1080));
+    }
+
+    #[test]
+    fn quarter_turn_transforms_swap_the_mode() {
+        for transform in [
+            Transform::Normal,
+            Transform::_180,
+            Transform::Flipped,
+            Transform::Flipped180,
+        ] {
+            assert_eq!(oriented_size((2560, 1440), transform), (2560, 1440));
+        }
+        for transform in [
+            Transform::_90,
+            Transform::_270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            assert_eq!(oriented_size((2560, 1440), transform), (1440, 2560));
+        }
+    }
+
+    #[test]
+    fn rotated_fractional_output_keeps_its_exact_device_size() {
+        // 2560x1440 turned 90 degrees at 1.5x: 960x1707 logical, and 1707 * 1.5
+        // would round to 2561.
+        let pixel_size = oriented_size((2560, 1440), Transform::_90);
+        let logical = logical_size(Some((960, 1707)), pixel_size, 2);
+        assert_eq!(logical, (960, 1707));
+        assert_eq!(device_size(pixel_size, logical, 2), (1440, 2560));
+    }
+
+    #[test]
+    fn logical_size_prefers_the_xdg_output_report() {
+        assert_eq!(
+            logical_size(Some((1280, 720)), (1920, 1080), 2),
+            (1280, 720)
+        );
+    }
+
+    #[test]
+    fn logical_size_without_a_usable_report_divides_the_mode() {
+        assert_eq!(logical_size(None, (3840, 2160), 2), (1920, 1080));
+        // A position event alone, or an empty size, must not yield 0x0.
+        assert_eq!(logical_size(Some((0, 0)), (3840, 2160), 2), (1920, 1080));
+        assert_eq!(logical_size(None, (1920, 1080), 0), (1920, 1080));
     }
 
     /// One pixel, as it sits in memory for the given format.

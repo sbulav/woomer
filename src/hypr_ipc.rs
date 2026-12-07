@@ -69,8 +69,11 @@ fn socket_paths(signature: &str, runtime_dir: Option<&str>) -> Vec<PathBuf> {
 /// under Hyprland, and with a warning when Hyprland is there but the query
 /// fails — a silent failure here is what hid the 0.57 breakage.
 fn request(command: &str) -> Option<Value> {
-    let signature = env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
-    let runtime_dir = env::var("XDG_RUNTIME_DIR").ok();
+    // An empty variable means "unset": it must not turn into a query against
+    // `hypr//.socket.sock` or a socket path relative to the working directory.
+    let non_empty = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
+    let signature = non_empty("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let runtime_dir = non_empty("XDG_RUNTIME_DIR");
 
     let result = socket_paths(&signature, runtime_dir.as_deref())
         .into_iter()
@@ -182,6 +185,49 @@ mod tests {
             Some((-13, 0))
         );
         assert_eq!(parse_cursor_position(&json(r#"{"x": 1}"#)), None);
+    }
+
+    /// Answer one request the way Hyprland does: read it, reply, hang up.
+    fn serve(mut server: UnixStream, reply: &'static [u8]) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut request = [0u8; 64];
+            let length = server.read(&mut request).expect("request is readable");
+            // Two writes, so the client has to keep reading until EOF.
+            let (head, tail) = reply.split_at(reply.len() / 2);
+            server.write_all(head).expect("reply is writable");
+            server.write_all(tail).expect("reply is writable");
+            request[..length].to_vec()
+        })
+    }
+
+    #[test]
+    fn query_sends_a_json_request_and_reads_the_reply_to_eof() {
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        let server = serve(server, br#"[{"name": "DP-1", "focused": true}]"#);
+
+        let reply = query(client, "monitors").expect("query succeeds");
+
+        assert_eq!(server.join().expect("server thread"), b"j/monitors");
+        assert_eq!(parse_focused_monitor(&reply).as_deref(), Some("DP-1"));
+    }
+
+    #[test]
+    fn query_reports_an_unparseable_reply() {
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        let server = serve(server, b"unknown request");
+
+        let error = query(client, "monitors").expect_err("reply is not JSON");
+
+        server.join().expect("server thread");
+        assert!(error.starts_with("unparseable reply"), "{error}");
+    }
+
+    #[test]
+    fn query_reports_a_closed_connection() {
+        let (client, server) = UnixStream::pair().expect("socket pair");
+        drop(server);
+
+        assert!(query(client, "monitors").is_err());
     }
 
     #[test]
