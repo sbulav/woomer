@@ -17,7 +17,9 @@ This fork carries the following fixes on top of upstream:
 - Fixed the cursor-spotlight bug on Hyprland and smoothed the spotlight transition.
 - Fixed image stitching and per-monitor image selection in multi-monitor setups.
 - Fixed the first-frame glitch on startup.
-- Dropped `libwayshot` in favour of `grim-rs` for screen capture.
+- Dropped `libwayshot` in favour of a built-in `wlr-screencopy` capture.
+- Output size comes from Wayland and Hyprland's IPC replies are parsed
+  leniently, so a Hyprland upgrade that reshapes them no longer breaks scaling.
 
 ## Controls
 
@@ -33,19 +35,13 @@ This fork carries the following fixes on top of upstream:
 | <kbd>Ctrl</kbd> + <kbd>SHIFT</kbd> + Scroll wheel         | Change the radius of the flashlight.         |
 
 ## HiDPI Displays
-### Hyprland
-If you set your scaling different to 1.0 in your .config/hypr/hyprland.conf, you also need the following variables to be set:
-```sh
-$scale = 2
-monitor = , highres, auto, $scale
+woomer is a native Wayland client: it draws the capture the compositor supplies
+(normally the output's full resolution) across whatever framebuffer the
+compositor gives its window, so scaled outputs need no extra configuration.
 
-xwayland {
-  force_zero_scaling = true
-}
-env = GDK_SCALE,$scale
-```
-
-Please also refer to: [Hyprland Wiki](https://wiki.hyprland.org/Configuring/XWayland/)
+Earlier versions of this README asked Hyprland users to set
+`xwayland { force_zero_scaling = true }` and `GDK_SCALE`. Those only affect
+XWayland and GTK applications; woomer does not read them.
 
 ## Building
 

@@ -85,12 +85,10 @@ struct OutputState {
     y: i32,
     mode_width: i32,
     mode_height: i32,
-    // From xdg-output; authoritative when the compositor provides it.
-    logical_x: i32,
-    logical_y: i32,
-    logical_width: i32,
-    logical_height: i32,
-    has_logical: bool,
+    // From xdg-output; authoritative when the compositor provides it. The two
+    // arrive as separate events, so either can be missing on its own.
+    logical_position: Option<(i32, i32)>,
+    logical_size: Option<(i32, i32)>,
 }
 
 impl OutputState {
@@ -101,30 +99,47 @@ impl OutputState {
     }
 
     fn geometry(&self) -> Geometry {
-        if self.has_logical {
-            return Geometry {
-                x: self.logical_x,
-                y: self.logical_y,
-                width: self.logical_width,
-                height: self.logical_height,
-            };
-        }
-
-        // No xdg-output: approximate logical size from the mode, the integer
-        // scale, and the transform (rotated outputs swap width/height).
-        let scale = self.scale.max(1);
-        let (mut width, mut height) = (self.mode_width / scale, self.mode_height / scale);
-        if matches!(
-            self.transform,
-            Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
-        ) {
-            std::mem::swap(&mut width, &mut height);
-        }
+        let (x, y) = self.logical_position.unwrap_or((self.x, self.y));
+        let (width, height) = logical_size(self.logical_size, self.pixel_size(), self.scale);
         Geometry {
-            x: self.x,
-            y: self.y,
+            x,
+            y,
             width,
             height,
+        }
+    }
+
+    /// Current mode in device pixels, oriented the way it appears on screen.
+    fn pixel_size(&self) -> (i32, i32) {
+        oriented_size((self.mode_width, self.mode_height), self.transform)
+    }
+}
+
+/// A mode as it appears on screen: outputs rotated by a quarter turn swap
+/// width and height.
+fn oriented_size(mode: (i32, i32), transform: Transform) -> (i32, i32) {
+    if matches!(
+        transform,
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270
+    ) {
+        (mode.1, mode.0)
+    } else {
+        mode
+    }
+}
+
+/// Logical size of an output: what xdg-output reported, or, without a usable
+/// report, the on-screen mode divided by the integer scale as an approximation.
+fn logical_size(
+    reported: Option<(i32, i32)>,
+    pixel_size: (i32, i32),
+    integer_scale: i32,
+) -> (i32, i32) {
+    match reported {
+        Some((width, height)) if width > 0 && height > 0 => (width, height),
+        _ => {
+            let scale = integer_scale.max(1);
+            (pixel_size.0 / scale, pixel_size.1 / scale)
         }
     }
 }
@@ -516,11 +531,8 @@ impl Dispatch<WlRegistry, ()> for State {
                     y: 0,
                     mode_width: 0,
                     mode_height: 0,
-                    logical_x: 0,
-                    logical_y: 0,
-                    logical_width: 0,
-                    logical_height: 0,
-                    has_logical: false,
+                    logical_position: None,
+                    logical_size: None,
                 });
             }
             _ => {}
@@ -597,14 +609,10 @@ impl Dispatch<ZxdgOutputV1, ()> for State {
 
         match event {
             zxdg_output_v1::Event::LogicalPosition { x, y } => {
-                entry.logical_x = x;
-                entry.logical_y = y;
-                entry.has_logical = true;
+                entry.logical_position = Some((x, y));
             }
             zxdg_output_v1::Event::LogicalSize { width, height } => {
-                entry.logical_width = width;
-                entry.logical_height = height;
-                entry.has_logical = true;
+                entry.logical_size = Some((width, height));
             }
             zxdg_output_v1::Event::Name { name } => {
                 // Prefer the wl_output v4 name; older compositors only send this one.
@@ -672,6 +680,45 @@ wayland_client::delegate_noop!(State: ignore ZxdgOutputManagerV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quarter_turn_transforms_swap_the_mode() {
+        for transform in [
+            Transform::Normal,
+            Transform::_180,
+            Transform::Flipped,
+            Transform::Flipped180,
+        ] {
+            assert_eq!(oriented_size((2560, 1440), transform), (2560, 1440));
+        }
+        for transform in [
+            Transform::_90,
+            Transform::_270,
+            Transform::Flipped90,
+            Transform::Flipped270,
+        ] {
+            assert_eq!(oriented_size((2560, 1440), transform), (1440, 2560));
+        }
+    }
+
+    #[test]
+    fn logical_size_prefers_the_xdg_output_report() {
+        assert_eq!(
+            logical_size(Some((1280, 720)), (1920, 1080), 2),
+            (1280, 720)
+        );
+    }
+
+    #[test]
+    fn logical_size_without_a_usable_report_divides_the_mode() {
+        assert_eq!(logical_size(None, (3840, 2160), 2), (1920, 1080));
+        // A position event alone, or an empty size, must not yield 0x0.
+        assert_eq!(logical_size(Some((0, 0)), (3840, 2160), 2), (1920, 1080));
+        assert_eq!(logical_size(None, (1920, 1080), 0), (1920, 1080));
+        // A rotated output divides its on-screen (swapped) mode.
+        let on_screen = oriented_size((2560, 1440), Transform::_90);
+        assert_eq!(logical_size(None, on_screen, 2), (720, 1280));
+    }
 
     /// One pixel, as it sits in memory for the given format.
     fn convert(bytes: [u8; 4], format: ShmFormat) -> [u8; 4] {
