@@ -432,7 +432,6 @@ fn main() {
         .transparent()
         .undecorated()
         .fullscreen()
-        .vsync()
         .build();
 
     let monitor_index = raylib_monitor_index(selected_output, &outputs).unwrap_or_else(|| {
@@ -446,6 +445,14 @@ fn main() {
     unsafe {
         SetWindowMonitor(monitor_index);
     }
+
+    // Pace frames with raylib's limiter instead of vsync. With a swap interval
+    // of 1, Hyprland 0.57 on NVIDIA keeps missing the next refresh, holding
+    // each frame for two and halving drags to ~30 fps. Wayland never tears a
+    // client, so vsync adds nothing here; the limiter holds a steady refresh
+    // rate for ~1% CPU.
+    let refresh_rate = unsafe { ffi::GetMonitorRefreshRate(monitor_index) };
+    rl.set_target_fps(if refresh_rate > 0 { refresh_rate as u32 } else { 60 });
 
     // The capture arrives at the output's full device-pixel resolution (e.g.
     // 3840x2560 for a 1920x1280 logical surface at scale 2). We keep that
